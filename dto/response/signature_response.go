@@ -21,24 +21,33 @@ type TimesheetSubmissionResponse struct {
 	VerificationURL   string     `json:"verification_url" example:"https://timesheet.example.com/verify/doc/ts-sec-token-123"`
 }
 
+// BeritaAcaraActivityItem summarizes a single daily activity flagged as Berita Acara for witness review.
+type BeritaAcaraActivityItem struct {
+	Date      string `json:"date" example:"2026-10-15"`
+	StartTime string `json:"start_time,omitempty" example:"08:00"`
+	EndTime   string `json:"end_time,omitempty" example:"17:00"`
+	Notes     string `json:"notes,omitempty" example:"Forgot clock-in due to onsite maintenance"`
+}
+
 // BeritaAcaraSubmissionResponse details the multi-party sign-off state for a Berita Acara.
 type BeritaAcaraSubmissionResponse struct {
-	ID                    string     `json:"id" example:"550e8400-e29b-41d4-a716-446655440001"`
-	UserID                uint       `json:"user_id" example:"1"`
-	EmployeeName          string     `json:"employee_name" example:"John Doe"`
-	WitnessID             uint       `json:"witness_id" example:"2"`
-	WitnessName           string     `json:"witness_name" example:"Jane Smith"`
-	Month                 int        `json:"month" example:"10"`
-	Year                  int        `json:"year" example:"2026"`
-	Status                string     `json:"status" example:"pending_witness"`
-	EmployeeSignedAt      *time.Time `json:"employee_signed_at,omitempty"`
-	WitnessSignedAt       *time.Time `json:"witness_signed_at,omitempty"`
-	WitnessRejectionNotes string     `json:"witness_rejection_notes,omitempty"`
-	VerificationToken     string     `json:"verification_token" example:"ba-sec-token-456"`
-	DocumentHash          string     `json:"document_hash,omitempty"`
-	VerificationURL       string     `json:"verification_url" example:"https://timesheet.example.com/verify/doc/ba-sec-token-456"`
-	CreatedAt             time.Time  `json:"created_at"`
-	UpdatedAt             time.Time  `json:"updated_at"`
+	ID                    string                    `json:"id" example:"550e8400-e29b-41d4-a716-446655440001"`
+	UserID                uint                      `json:"user_id" example:"1"`
+	EmployeeName          string                    `json:"employee_name" example:"John Doe"`
+	WitnessID             uint                      `json:"witness_id" example:"2"`
+	WitnessName           string                    `json:"witness_name" example:"Jane Smith"`
+	Month                 int                       `json:"month" example:"10"`
+	Year                  int                       `json:"year" example:"2026"`
+	Status                string                    `json:"status" example:"pending_witness"`
+	EmployeeSignedAt      *time.Time                `json:"employee_signed_at,omitempty"`
+	WitnessSignedAt       *time.Time                `json:"witness_signed_at,omitempty"`
+	WitnessRejectionNotes string                    `json:"witness_rejection_notes,omitempty"`
+	VerificationToken     string                    `json:"verification_token" example:"ba-sec-token-456"`
+	DocumentHash          string                    `json:"document_hash,omitempty"`
+	VerificationURL       string                    `json:"verification_url" example:"https://timesheet.example.com/verify/doc/ba-sec-token-456"`
+	Items                 []BeritaAcaraActivityItem `json:"items,omitempty"`
+	CreatedAt             time.Time                 `json:"created_at"`
+	UpdatedAt             time.Time                 `json:"updated_at"`
 }
 
 // DocumentAuditTrailItem represents a single step in a document's verification audit log trail.

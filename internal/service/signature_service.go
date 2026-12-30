@@ -77,7 +77,8 @@ func MaskIP(ipStr string) string {
 const (
 	errUserNotFoundMsg  = "Pengguna tidak ditemukan"
 	errInvalidPeriodMsg = "Bulan atau tahun tidak valid"
-	beritaAcaraPath     = "/berita-acara"
+	witnessRequestsPath = "/berita-acara/witness-requests"
+	dashboardPath       = "/dashboard"
 )
 
 // SignatureService provides business operations for profile signature management,
@@ -404,14 +405,14 @@ func (s *signatureService) validateBeritaAcaraActivities(ctx context.Context, us
 
 func (s *signatureService) notifyWitnessRequest(witness *models.User, employeeName, periodStr string) {
 	if s.mailer != nil && witness.Email != "" {
-		reviewLink := fmt.Sprintf("%s%s", strings.TrimRight(s.baseURL, "/"), beritaAcaraPath)
+		reviewLink := fmt.Sprintf("%s%s", strings.TrimRight(s.baseURL, "/"), witnessRequestsPath)
 		_ = s.mailer.SendWitnessRequestEmail(witness.Email, witness.Name, employeeName, periodStr, reviewLink)
 	}
 	if s.pushSvc != nil {
 		s.pushSvc.SendToUser(witness.ID, push.Payload{
 			Title: "Witness Signature Request",
 			Body:  fmt.Sprintf("%s requested you to witness their Berita Acara (%s)", employeeName, periodStr),
-			URL:   beritaAcaraPath,
+			URL:   witnessRequestsPath,
 		})
 	}
 }
@@ -558,7 +559,8 @@ func (s *signatureService) approveWitness(
 	}
 
 	periodStr := fmt.Sprintf("%s %d", services.MonthNameEnglish(sub.Month), sub.Year)
-	dlLink := fmt.Sprintf("%s%s", strings.TrimRight(s.baseURL, "/"), beritaAcaraPath)
+	periodPath := fmt.Sprintf("%s?month=%d&year=%d", dashboardPath, sub.Month, sub.Year)
+	dlLink := fmt.Sprintf("%s%s", strings.TrimRight(s.baseURL, "/"), periodPath)
 	if s.mailer != nil && employee.Email != "" {
 		_ = s.mailer.SendBeritaAcaraApprovedEmail(employee.Email, employee.Name, witness.Name, periodStr, dlLink)
 	}
@@ -566,7 +568,7 @@ func (s *signatureService) approveWitness(
 		s.pushSvc.SendToUser(employee.ID, push.Payload{
 			Title: "Berita Acara Approved",
 			Body:  fmt.Sprintf("Witness %s has signed your Berita Acara (%s)", witness.Name, periodStr),
-			URL:   beritaAcaraPath,
+			URL:   periodPath,
 		})
 	}
 	return nil
@@ -607,10 +609,11 @@ func (s *signatureService) rejectWitness(
 		_ = s.mailer.SendBeritaAcaraRejectedEmail(employee.Email, employee.Name, witness.Name, periodStr, trimmedNotes)
 	}
 	if s.pushSvc != nil {
+		periodPath := fmt.Sprintf("%s?month=%d&year=%d", dashboardPath, sub.Month, sub.Year)
 		s.pushSvc.SendToUser(employee.ID, push.Payload{
 			Title: "Berita Acara Requires Revision",
 			Body:  fmt.Sprintf("Witness %s requested revisions on your Berita Acara: %s", witness.Name, trimmedNotes),
-			URL:   beritaAcaraPath,
+			URL:   periodPath,
 		})
 	}
 	return nil
@@ -755,6 +758,34 @@ func (s *signatureService) GetBeritaAcaraSubmission(ctx context.Context, userID 
 	}, nil
 }
 
+func (s *signatureService) fetchBeritaAcaraItems(ctx context.Context, userID uint, month, year int) []response.BeritaAcaraActivityItem {
+	if s.activityRepo == nil {
+		return nil
+	}
+	filter := repository.ActivityFilter{
+		Month: &month,
+		Year:  &year,
+		IsAll: true,
+	}
+	activities, _, err := s.activityRepo.ListActiveByUser(ctx, userID, filter)
+	if err != nil {
+		return nil
+	}
+	var items []response.BeritaAcaraActivityItem
+	for _, a := range activities {
+		if !a.IsBeritaAcara {
+			continue
+		}
+		items = append(items, response.BeritaAcaraActivityItem{
+			Date:      a.Date.Format("2006-01-02"),
+			StartTime: a.StartTime,
+			EndTime:   a.EndTime,
+			Notes:     a.BeritaAcaraNotes,
+		})
+	}
+	return items
+}
+
 // ListPendingWitnessRequests returns submissions pending approval by the witness.
 func (s *signatureService) ListPendingWitnessRequests(ctx context.Context, witnessID uint) ([]response.BeritaAcaraSubmissionResponse, error) {
 	list, err := s.submissionRepo.ListPendingWitnessRequests(ctx, witnessID)
@@ -785,6 +816,7 @@ func (s *signatureService) ListPendingWitnessRequests(ctx context.Context, witne
 			EmployeeSignedAt:  sub.EmployeeSignedAt,
 			VerificationToken: sub.VerificationToken,
 			VerificationURL:   s.verificationURL(sub.VerificationToken),
+			Items:             s.fetchBeritaAcaraItems(ctx, sub.UserID, sub.Month, sub.Year),
 			CreatedAt:         sub.CreatedAt,
 			UpdatedAt:         sub.UpdatedAt,
 		})

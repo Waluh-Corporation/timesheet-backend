@@ -487,6 +487,7 @@ func TestSignatureService_BeritaAcaraWorkflow(t *testing.T) {
 	require.NoError(t, err)
 	assert.Len(t, pendingList, 1)
 	assert.Equal(t, submitResp.ID, pendingList[0].ID)
+	assert.Len(t, pendingList[0].Items, 1)
 
 	// 4. Non-witness cannot approve/reject -> ErrForbidden
 	_, err = svc.WitnessAction(ctx, 999, submitResp.ID, &request.WitnessActionRequest{Action: "approve"}, meta)
