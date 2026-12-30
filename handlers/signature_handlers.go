@@ -264,6 +264,50 @@ func (s *Server) SubmitBeritaAcara(c *gin.Context) {
 	RespondSuccess(c, http.StatusOK, resp)
 }
 
+// ChangeBeritaAcaraWitness godoc
+// @Summary Change witness on a pending Berita Acara submission
+// @Description Reassigns a pending Berita Acara submission to another eligible witness without revoking.
+// @Tags Signatures
+// @Accept json
+// @Produce json
+// @Param id path string true "Submission ID"
+// @Param request body request.ChangeWitnessRequest true "New witness payload"
+// @Success 200 {object} map[string]interface{}
+// @Router /api/v1/berita-acara/{id}/witness [put]
+func (s *Server) ChangeBeritaAcaraWitness(c *gin.Context) {
+	if s.SignatureSvc == nil {
+		RespondError(c, http.StatusInternalServerError, errSignatureSvcNotInit)
+		return
+	}
+
+	submissionID := c.Param("id")
+	if submissionID == "" {
+		RespondError(c, http.StatusBadRequest, "Submission ID wajib diisi")
+		return
+	}
+
+	var req request.ChangeWitnessRequest
+	if err := c.ShouldBindJSON(&req); err != nil {
+		RespondError(c, http.StatusBadRequest, errInvalidParamPrefix+err.Error())
+		return
+	}
+
+	userID := currentUserID(c)
+	meta := extractAuditMeta(c)
+	resp, err := s.SignatureSvc.ChangeBeritaAcaraWitness(c.Request.Context(), userID, submissionID, &req, meta)
+	if err != nil {
+		var userErr *domain.UserError
+		if errors.As(err, &userErr) {
+			RespondError(c, domain.MapErrorToHTTPStatus(userErr.Err), userErr.Msg)
+			return
+		}
+		RespondError(c, http.StatusInternalServerError, err.Error())
+		return
+	}
+
+	RespondSuccess(c, http.StatusOK, resp)
+}
+
 // WitnessAction godoc
 // @Summary Approve or reject Berita Acara as witness
 // @Description Allows the designated witness to sign/approve or reject with revision notes.

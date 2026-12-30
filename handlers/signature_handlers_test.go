@@ -595,6 +595,10 @@ func (m *mockErrSigService) SubmitBeritaAcara(ctx context.Context, userID uint, 
 	return nil, m.errToReturn
 }
 
+func (m *mockErrSigService) ChangeBeritaAcaraWitness(ctx context.Context, userID uint, submissionID string, req *request.ChangeWitnessRequest, meta service.AuditMeta) (*response.BeritaAcaraSubmissionResponse, error) {
+	return nil, m.errToReturn
+}
+
 func (m *mockErrSigService) WitnessAction(ctx context.Context, witnessID uint, submissionID string, req *request.WitnessActionRequest, meta service.AuditMeta) (*response.BeritaAcaraSubmissionResponse, error) {
 	return nil, m.errToReturn
 }
