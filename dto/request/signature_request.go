@@ -30,3 +30,8 @@ type WitnessActionRequest struct {
 	Action string `json:"action" binding:"required,oneof=approve reject" example:"approve"`
 	Notes  string `json:"notes,omitempty" example:"Mohon perbaiki tanggal kejadian nomor 3"`
 }
+
+// ChangeWitnessRequest represents the payload to reassign a pending Berita Acara submission to another witness.
+type ChangeWitnessRequest struct {
+	WitnessID uint `json:"witness_id" binding:"required,gt=0" example:"3"`
+}

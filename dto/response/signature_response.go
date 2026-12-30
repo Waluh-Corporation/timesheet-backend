@@ -36,8 +36,9 @@ type BeritaAcaraSubmissionResponse struct {
 	WitnessRejectionNotes string     `json:"witness_rejection_notes,omitempty"`
 	VerificationToken     string     `json:"verification_token" example:"ba-sec-token-456"`
 	DocumentHash          string     `json:"document_hash,omitempty"`
-	VerificationURL       string     `json:"verification_url" example:"https://timesheet.example.com/verify/doc/ba-sec-token-456"`
-	CreatedAt             time.Time  `json:"created_at"`
+	VerificationURL       string           `json:"verification_url" example:"https://timesheet.example.com/verify/doc/ba-sec-token-456"`
+	SuggestedWitness      *WitnessResponse `json:"suggested_witness,omitempty"`
+	CreatedAt             time.Time        `json:"created_at"`
 	UpdatedAt             time.Time  `json:"updated_at"`
 }
 

@@ -12,6 +12,7 @@ import (
 	_ "image/jpeg" // Register JPEG image decoder for image.Decode
 	_ "image/png"  // Register PNG image decoder for image.Decode
 	"net"
+	"sort"
 	"strings"
 	"time"
 
@@ -95,6 +96,7 @@ type SignatureService interface {
 
 	// Berita Acara signing
 	SubmitBeritaAcara(ctx context.Context, userID uint, req *request.SubmitBeritaAcaraRequest, meta AuditMeta) (*response.BeritaAcaraSubmissionResponse, error)
+	ChangeBeritaAcaraWitness(ctx context.Context, userID uint, submissionID string, req *request.ChangeWitnessRequest, meta AuditMeta) (*response.BeritaAcaraSubmissionResponse, error)
 	WitnessAction(ctx context.Context, witnessID uint, submissionID string, req *request.WitnessActionRequest, meta AuditMeta) (*response.BeritaAcaraSubmissionResponse, error)
 	RevokeBeritaAcara(ctx context.Context, userID uint, submissionID string, meta AuditMeta) error
 	GetBeritaAcaraSubmission(ctx context.Context, userID uint, month, year int) (*response.BeritaAcaraSubmissionResponse, error)
@@ -231,15 +233,12 @@ func (s *signatureService) GetSignature(ctx context.Context, userID uint) (*resp
 	}, nil
 }
 
-// DeleteSignature removes the user's stored signature.
+// DeleteSignature removes the user's active profile signature reference while preserving
+// stored objects in S3 so previously signed documents retain verifiable signature images.
 func (s *signatureService) DeleteSignature(ctx context.Context, userID uint) error {
 	user, err := s.userRepo.FindByID(ctx, userID)
 	if err != nil || user == nil {
 		return domain.NewUserError(domain.ErrNotFound, errUserNotFoundMsg)
-	}
-
-	if user.SignatureFileKey != "" && s.storageSvc != nil {
-		_ = s.storageSvc.Delete(ctx, user.SignatureFileKey)
 	}
 
 	if err := s.userRepo.UpdateSignatureFileKey(ctx, userID, ""); err != nil {
@@ -447,6 +446,9 @@ func (s *signatureService) validateSubmitterAndWitness(ctx context.Context, user
 	if err != nil || witness == nil || !witness.IsActive {
 		return nil, nil, domain.NewUserError(domain.ErrNotFound, "Saksi yang dipilih tidak ditemukan atau tidak aktif")
 	}
+	if witness.Role != "" && witness.Role != models.RoleUser {
+		return nil, nil, domain.NewUserError(domain.ErrInvalidInput, "Saksi harus merupakan pengguna dengan peran 'user'")
+	}
 	return user, witness, nil
 }
 
@@ -454,6 +456,14 @@ func (s *signatureService) validateSubmitterAndWitness(ctx context.Context, user
 func (s *signatureService) SubmitBeritaAcara(ctx context.Context, userID uint, req *request.SubmitBeritaAcaraRequest, meta AuditMeta) (*response.BeritaAcaraSubmissionResponse, error) {
 	if req == nil || req.Month < 1 || req.Month > 12 || req.Year < 2000 || req.Year > 2100 {
 		return nil, domain.NewUserError(domain.ErrInvalidInput, errInvalidPeriodMsg)
+	}
+
+	existing, err := s.submissionRepo.FindBeritaAcaraSubmission(ctx, userID, req.Month, req.Year)
+	if err != nil {
+		return nil, fmt.Errorf("check existing berita acara submission: %w", err)
+	}
+	if existing != nil && (existing.Status == models.SubmissionStatusPendingWitness || existing.Status == models.SubmissionStatusSigned) {
+		return nil, domain.NewUserError(domain.ErrInvalidInput, "Berita Acara periode ini sedang menunggu persetujuan atau sudah ditandatangani. Batalkan pengajuan terlebih dahulu untuk mengajukan ulang.")
 	}
 
 	if req.WitnessID == 0 {
@@ -478,26 +488,36 @@ func (s *signatureService) SubmitBeritaAcara(ctx context.Context, userID uint, r
 
 	now := s.nowFunc()
 	token := uuid.New().String()
+	subID := uuid.New().String()
+	if existing != nil && existing.ID != "" {
+		subID = existing.ID
+	}
 
-	metaBytes, _ := json.Marshal(map[string]interface{}{
-		"submit_ip":         meta.IP,
-		"submit_user_agent": meta.UserAgent,
-		"employee_name":     user.Name,
-		"witness_name":      witness.Name,
-	})
+	metaMap := make(map[string]interface{})
+	if existing != nil && len(existing.AuditMetadata) > 0 {
+		_ = json.Unmarshal(existing.AuditMetadata, &metaMap)
+	}
+	metaMap["submit_ip"] = meta.IP
+	metaMap["submit_user_agent"] = meta.UserAgent
+	metaMap["employee_name"] = user.Name
+	metaMap["witness_name"] = witness.Name
+	metaBytes, _ := json.Marshal(metaMap)
 
 	sub := &models.BeritaAcaraSubmission{
-		ID:                uuid.New().String(),
-		UserID:            userID,
-		WitnessID:         req.WitnessID,
-		Month:             req.Month,
-		Year:              req.Year,
-		Status:            models.SubmissionStatusPendingWitness,
-		EmployeeSignedAt:  &now,
-		VerificationToken: token,
-		AuditMetadata:     datatypes.JSON(metaBytes),
-		CreatedAt:         now,
-		UpdatedAt:         now,
+		ID:                    subID,
+		UserID:                userID,
+		WitnessID:             req.WitnessID,
+		Month:                 req.Month,
+		Year:                  req.Year,
+		Status:                models.SubmissionStatusPendingWitness,
+		EmployeeSignedAt:      &now,
+		WitnessSignedAt:       nil,
+		WitnessRejectionNotes: "",
+		VerificationToken:     token,
+		DocumentHash:          "",
+		AuditMetadata:         datatypes.JSON(metaBytes),
+		CreatedAt:             now,
+		UpdatedAt:             now,
 	}
 
 	if err := s.submissionRepo.UpsertBeritaAcaraSubmission(ctx, sub); err != nil {
@@ -524,6 +544,108 @@ func (s *signatureService) SubmitBeritaAcara(ctx context.Context, userID uint, r
 	}, nil
 }
 
+// ChangeBeritaAcaraWitness reassigns a pending Berita Acara submission to a different witness without revoking.
+func (s *signatureService) ChangeBeritaAcaraWitness(ctx context.Context, userID uint, submissionID string, req *request.ChangeWitnessRequest, meta AuditMeta) (*response.BeritaAcaraSubmissionResponse, error) {
+	if req == nil || req.WitnessID == 0 {
+		return nil, domain.NewUserError(domain.ErrInvalidInput, "Witness ID wajib diisi")
+	}
+
+	sub, err := s.submissionRepo.FindBeritaAcaraByID(ctx, submissionID)
+	if err != nil {
+		return nil, fmt.Errorf("find berita acara by id: %w", err)
+	}
+	if sub == nil {
+		return nil, domain.NewUserError(domain.ErrNotFound, "Berita Acara tidak ditemukan")
+	}
+	if sub.UserID != userID {
+		return nil, domain.ErrForbidden
+	}
+	if sub.Status != models.SubmissionStatusPendingWitness {
+		return nil, domain.NewUserError(domain.ErrInvalidInput, "Saksi hanya dapat diganti saat pengajuan masih menunggu persetujuan saksi")
+	}
+	if sub.WitnessID == req.WitnessID {
+		return nil, domain.NewUserError(domain.ErrInvalidInput, "Saksi baru sama dengan saksi saat ini")
+	}
+
+	user, newWitness, err := s.validateSubmitterAndWitness(ctx, userID, req.WitnessID)
+	if err != nil {
+		return nil, err
+	}
+
+	oldWitnessID := sub.WitnessID
+	now := s.nowFunc()
+	sub.WitnessID = req.WitnessID
+	sub.UpdatedAt = now
+
+	metaMap := make(map[string]interface{})
+	if len(sub.AuditMetadata) > 0 {
+		_ = json.Unmarshal(sub.AuditMetadata, &metaMap)
+	}
+	metaMap["previous_witness_id"] = oldWitnessID
+	metaMap["witness_changed_at"] = now.Format(time.RFC3339)
+	metaMap["witness_changed_ip"] = meta.IP
+	metaMap["witness_name"] = newWitness.Name
+	metaBytes, _ := json.Marshal(metaMap)
+	sub.AuditMetadata = datatypes.JSON(metaBytes)
+
+	if err := s.submissionRepo.UpsertBeritaAcaraSubmission(ctx, sub); err != nil {
+		return nil, fmt.Errorf("update berita acara witness: %w", err)
+	}
+
+	_, _ = s.activityRepo.UpdateMonthlyWitness(ctx, userID, sub.Month, sub.Year, req.WitnessID)
+
+	periodStr := fmt.Sprintf("%s %d", services.MonthNameEnglish(sub.Month), sub.Year)
+	s.notifyWitnessRequest(newWitness, user.Name, periodStr)
+	if s.pushSvc != nil && oldWitnessID != 0 {
+		s.pushSvc.SendToUser(oldWitnessID, push.Payload{
+			Title: "Witness Request Reassigned",
+			Body:  fmt.Sprintf("%s reassigned their Berita Acara (%s) to another witness", user.Name, periodStr),
+			URL:   "/berita-acara/witness-requests",
+		})
+	}
+
+	return &response.BeritaAcaraSubmissionResponse{
+		ID:                sub.ID,
+		UserID:            sub.UserID,
+		EmployeeName:      user.Name,
+		WitnessID:         sub.WitnessID,
+		WitnessName:       newWitness.Name,
+		Month:             sub.Month,
+		Year:              sub.Year,
+		Status:            sub.Status,
+		EmployeeSignedAt:  sub.EmployeeSignedAt,
+		VerificationToken: sub.VerificationToken,
+		VerificationURL:   s.verificationURL(sub.VerificationToken),
+		CreatedAt:         sub.CreatedAt,
+		UpdatedAt:         sub.UpdatedAt,
+	}, nil
+}
+
+func (s *signatureService) computeBeritaAcaraHash(ctx context.Context, sub *models.BeritaAcaraSubmission, signedAt time.Time) string {
+	h := sha256.New()
+	_, _ = fmt.Fprintf(h, "type:berita_acara|uid:%d|wid:%d|month:%d|year:%d|token:%s|time:%d",
+		sub.UserID, sub.WitnessID, sub.Month, sub.Year, sub.VerificationToken, signedAt.Unix())
+
+	if s.activityRepo != nil {
+		filter := repository.ActivityFilter{Month: &sub.Month, Year: &sub.Year, IsAll: true}
+		if activities, _, err := s.activityRepo.ListActiveByUser(ctx, sub.UserID, filter); err == nil {
+			var lines []string
+			for _, a := range activities {
+				if a.IsBeritaAcara {
+					lines = append(lines, fmt.Sprintf("%s|%s|%s|%s",
+						a.Date.Format("2006-01-02"), a.StartTime, a.EndTime, strings.TrimSpace(a.BeritaAcaraNotes)))
+				}
+			}
+			sort.Strings(lines)
+			for _, line := range lines {
+				_, _ = fmt.Fprintf(h, "|item:%s", line)
+			}
+		}
+	}
+
+	return hex.EncodeToString(h.Sum(nil))
+}
+
 func (s *signatureService) approveWitness(
 	ctx context.Context,
 	sub *models.BeritaAcaraSubmission,
@@ -535,10 +657,7 @@ func (s *signatureService) approveWitness(
 	}
 
 	now := s.nowFunc()
-	h := sha256.New()
-	_, _ = fmt.Fprintf(h, "type:berita_acara|uid:%d|wid:%d|month:%d|year:%d|token:%s|time:%d",
-		sub.UserID, sub.WitnessID, sub.Month, sub.Year, sub.VerificationToken, now.Unix())
-	docHash := hex.EncodeToString(h.Sum(nil))
+	docHash := s.computeBeritaAcaraHash(ctx, sub, now)
 
 	sub.Status = models.SubmissionStatusSigned
 	sub.WitnessSignedAt = &now
@@ -693,7 +812,16 @@ func (s *signatureService) RevokeBeritaAcara(ctx context.Context, userID uint, s
 		return domain.ErrForbidden
 	}
 
+	if tsLocked, _ := s.submissionRepo.IsTimesheetLocked(ctx, sub.UserID, sub.Month, sub.Year); tsLocked {
+		return domain.NewUserError(domain.ErrLockedPeriod, "Timesheet periode ini sudah ditandatangani. Batalkan tanda tangan timesheet terlebih dahulu.")
+	}
+
+	if sub.Status != models.SubmissionStatusPendingWitness && sub.Status != models.SubmissionStatusSigned {
+		return domain.NewUserError(domain.ErrInvalidInput, "Pengajuan Berita Acara tidak dalam status yang dapat dibatalkan")
+	}
+
 	now := s.nowFunc()
+	prevStatus := sub.Status
 	sub.Status = models.SubmissionStatusRevoked
 	sub.UpdatedAt = now
 
@@ -702,13 +830,49 @@ func (s *signatureService) RevokeBeritaAcara(ctx context.Context, userID uint, s
 	metaMap["revoked_at"] = now.Format(time.RFC3339)
 	metaMap["revoked_ip"] = meta.IP
 	metaMap["revoked_user_agent"] = meta.UserAgent
+	metaMap["revoked_from_status"] = prevStatus
 	metaBytes, _ := json.Marshal(metaMap)
 	sub.AuditMetadata = datatypes.JSON(metaBytes)
 
 	if err := s.submissionRepo.UpsertBeritaAcaraSubmission(ctx, sub); err != nil {
 		return fmt.Errorf("revoke berita acara: %w", err)
 	}
+
+	if s.pushSvc != nil && sub.WitnessID != 0 {
+		periodStr := fmt.Sprintf("%s %d", services.MonthNameEnglish(sub.Month), sub.Year)
+		empName := "An employee"
+		if sub.User != nil && sub.User.Name != "" {
+			empName = sub.User.Name
+		} else if u, err := s.userRepo.FindByID(ctx, sub.UserID); err == nil && u != nil && u.Name != "" {
+			empName = u.Name
+		}
+		s.pushSvc.SendToUser(sub.WitnessID, push.Payload{
+			Title: "Berita Acara Revoked",
+			Body:  fmt.Sprintf("%s cancelled their Berita Acara submission (%s)", empName, periodStr),
+			URL:   "/berita-acara/witness-requests",
+		})
+	}
 	return nil
+}
+
+func (s *signatureService) resolvePreviousMonthWitness(ctx context.Context, userID uint, month, year int) *response.WitnessResponse {
+	if s.activityRepo == nil {
+		return nil
+	}
+	prevMonth := month - 1
+	prevYear := year
+	if prevMonth < 1 {
+		prevMonth = 12
+		prevYear--
+	}
+	w, err := s.activityRepo.GetMonthlyWitness(ctx, userID, prevMonth, prevYear)
+	if err != nil || w == nil || !w.IsActive {
+		return nil
+	}
+	return &response.WitnessResponse{
+		ID:   w.ID,
+		Name: w.Name,
+	}
 }
 
 // GetBeritaAcaraSubmission fetches the submission status for the user and month.
@@ -717,12 +881,14 @@ func (s *signatureService) GetBeritaAcaraSubmission(ctx context.Context, userID 
 	if err != nil {
 		return nil, fmt.Errorf("find berita acara submission: %w", err)
 	}
+	suggested := s.resolvePreviousMonthWitness(ctx, userID, month, year)
 	if sub == nil {
 		return &response.BeritaAcaraSubmissionResponse{
-			UserID: userID,
-			Month:  month,
-			Year:   year,
-			Status: models.SubmissionStatusDraft,
+			UserID:           userID,
+			Month:            month,
+			Year:             year,
+			Status:           models.SubmissionStatusDraft,
+			SuggestedWitness: suggested,
 		}, nil
 	}
 
@@ -750,6 +916,7 @@ func (s *signatureService) GetBeritaAcaraSubmission(ctx context.Context, userID 
 		VerificationToken:     sub.VerificationToken,
 		DocumentHash:          sub.DocumentHash,
 		VerificationURL:       s.verificationURL(sub.VerificationToken),
+		SuggestedWitness:      suggested,
 		CreatedAt:             sub.CreatedAt,
 		UpdatedAt:             sub.UpdatedAt,
 	}, nil

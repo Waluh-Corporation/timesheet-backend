@@ -1082,3 +1082,59 @@ func TestActivityService_GetEligibleWitnesses(t *testing.T) {
 		}
 	}
 }
+
+type mockLockedBASubRepo struct {
+	repository.SubmissionRepository
+	baLocked bool
+}
+
+func (m *mockLockedBASubRepo) IsTimesheetLocked(ctx context.Context, userID uint, month, year int) (bool, error) {
+	return false, nil
+}
+
+func (m *mockLockedBASubRepo) IsBeritaAcaraLocked(ctx context.Context, userID uint, month, year int) (bool, error) {
+	return m.baLocked, nil
+}
+
+func TestActivityService_CannotUncheckBeritaAcaraWhenLocked(t *testing.T) {
+	repo := newMockActivityRepo()
+	ctx := context.Background()
+
+	now := time.Now().In(jakartaLocation())
+	targetDate := time.Date(now.Year(), now.Month(), 5, 0, 0, 0, 0, jakartaLocation())
+	dateStr := targetDate.Format(dateFormatYYYYMMDD)
+
+	wID := uint(2)
+	repo.activities[1] = &models.DailyActivity{
+		ID:               1,
+		UserID:           1,
+		Date:             targetDate,
+		StartTime:        "08:00",
+		EndTime:          "17:00",
+		Status:           "P",
+		Activity:         "Incident work",
+		IsBeritaAcara:    true,
+		WitnessID:        &wID,
+		BeritaAcaraNotes: "Forgot clock in",
+		IsActive:         true,
+	}
+
+	subRepo := &mockLockedBASubRepo{baLocked: true}
+	svc := NewActivityService(repo, subRepo)
+
+	err := svc.UpsertDailyActivity(ctx, 1, &request.DailyActivityRequest{
+		Date:          dateStr,
+		StartTime:     "08:00",
+		EndTime:       "17:00",
+		Status:        "P",
+		Activity:      "Tried to uncheck BA",
+		IsBeritaAcara: false,
+	})
+	if err == nil {
+		t.Fatal("expected ErrLockedPeriod when unchecking IsBeritaAcara on locked period, got nil")
+	}
+	var userErr *domain.UserError
+	if !errors.As(err, &userErr) || !errors.Is(userErr.Err, domain.ErrLockedPeriod) {
+		t.Fatalf("expected ErrLockedPeriod, got: %v", err)
+	}
+}

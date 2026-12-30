@@ -181,13 +181,15 @@ func (s *activityService) UpsertDailyActivity(ctx context.Context, userID uint, 
 		return err
 	}
 
+	existing, existingErr := s.repo.FindActiveByUserAndDate(ctx, userID, date)
+
 	if s.subRepo != nil {
 		m := int(date.Month())
 		y := date.Year()
 		if tsLocked, _ := s.subRepo.IsTimesheetLocked(ctx, userID, m, y); tsLocked {
 			return domain.NewUserError(domain.ErrLockedPeriod, "Periode timesheet ini telah ditandatangani. Batalkan tanda tangan terlebih dahulu untuk mengubah aktivitas.")
 		}
-		if req.IsBeritaAcara {
+		if req.IsBeritaAcara || (existingErr == nil && existing != nil && existing.IsBeritaAcara) {
 			if baLocked, _ := s.subRepo.IsBeritaAcaraLocked(ctx, userID, m, y); baLocked {
 				return domain.NewUserError(domain.ErrLockedPeriod, "Periode Berita Acara ini telah diajukan/ditandatangani. Batalkan pengajuan terlebih dahulu untuk mengubah aktivitas.")
 			}
@@ -227,8 +229,7 @@ func (s *activityService) UpsertDailyActivity(ctx context.Context, userID uint, 
 		return domain.NewUserError(domain.ErrInvalidInput, err.Error())
 	}
 
-	existing, err := s.repo.FindActiveByUserAndDate(ctx, userID, date)
-	if err == nil && existing != nil && existing.ID != 0 {
+	if existingErr == nil && existing != nil && existing.ID != 0 {
 		// Existing active record found -> UPDATE
 		existing.StartTime = req.StartTime
 		existing.EndTime = req.EndTime

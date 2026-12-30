@@ -889,8 +889,10 @@ func TestSignatureService_ComprehensiveBranches(t *testing.T) {
 		validB64 := generateTestSignatureBase64(50, 50)
 		_, _ = svc.UploadSignature(ctx, witness.ID, validB64)
 
-		baSub, err := svc.SubmitBeritaAcara(ctx, user.ID, &request.SubmitBeritaAcaraRequest{Month: 10, Year: 2026, WitnessID: witness.ID}, meta)
+		// Reuse the pending BA submission from the previous subtest (month 10)
+		baSub, err := svc.GetBeritaAcaraSubmission(ctx, user.ID, 10, 2026)
 		require.NoError(t, err)
+		require.Equal(t, models.SubmissionStatusPendingWitness, baSub.Status)
 
 		subRepo.findBaErr = errors.New("find ba error")
 		_, err = svc.WitnessAction(ctx, witness.ID, baSub.ID, &request.WitnessActionRequest{Action: "approve"}, meta)
@@ -1245,4 +1247,106 @@ func TestSignatureService_AuditTrail_Comprehensive(t *testing.T) {
 		assert.Equal(t, "172.16.***.***", vRevoked.AuditTrail[3].MaskedIP)
 		assert.Equal(t, "revoked", vRevoked.AuditTrail[3].Status)
 	})
+}
+
+func TestSignatureService_Phase2IntegrityAndWitnessReassign(t *testing.T) {
+	ctx := context.Background()
+	meta := service.AuditMeta{IP: "10.0.0.1", UserAgent: "test"}
+
+	userRepo := newMockUserRepo()
+	actRepo := newMockActivityRepo()
+	subRepo := newMockSubmissionRepo()
+	storageSvc := newMockStorageSvc()
+
+	emp := &models.User{ID: 1, Name: "Employee One", Email: "emp@namulab.id", Role: models.RoleUser, IsActive: true, SignatureFileKey: "signatures/1.png"}
+	witA := &models.User{ID: 2, Name: "Witness A", Email: "wita@namulab.id", Role: models.RoleUser, IsActive: true, SignatureFileKey: "signatures/2.png"}
+	witB := &models.User{ID: 3, Name: "Witness B", Email: "witb@namulab.id", Role: models.RoleUser, IsActive: true, SignatureFileKey: "signatures/3.png"}
+	adminUser := &models.User{ID: 4, Name: "Admin", Email: "admin@namulab.id", Role: models.RoleAdmin, IsActive: true}
+
+	userRepo.users[emp.ID] = emp
+	userRepo.users[witA.ID] = witA
+	userRepo.users[witB.ID] = witB
+	userRepo.users[adminUser.ID] = adminUser
+
+	storageSvc.files["signatures/1.png"] = []byte("png1")
+	storageSvc.files["signatures/2.png"] = []byte("png2")
+
+	actRepo.activities = []models.DailyActivity{
+		{
+			ID:               101,
+			UserID:           emp.ID,
+			Date:             time.Date(2026, 12, 5, 0, 0, 0, 0, time.UTC),
+			StartTime:        "08:00",
+			EndTime:          "17:00",
+			Activity:         "Incident work",
+			IsBeritaAcara:    true,
+			BeritaAcaraNotes: "Forgot tap in",
+			IsActive:         true,
+		},
+	}
+
+	svc := service.NewSignatureService(userRepo, actRepo, subRepo, storageSvc, nil, nil, "https://timesheet.namulab.id")
+
+	// 1. Admin cannot be selected as witness
+	_, err := svc.SubmitBeritaAcara(ctx, emp.ID, &request.SubmitBeritaAcaraRequest{Month: 12, Year: 2026, WitnessID: adminUser.ID}, meta)
+	assert.ErrorContains(t, err, "peran 'user'")
+
+	// 2. Submit successfully
+	sub1, err := svc.SubmitBeritaAcara(ctx, emp.ID, &request.SubmitBeritaAcaraRequest{Month: 12, Year: 2026, WitnessID: witA.ID}, meta)
+	require.NoError(t, err)
+	assert.Equal(t, models.SubmissionStatusPendingWitness, sub1.Status)
+
+	// 3. Re-submit while pending_witness must fail
+	_, err = svc.SubmitBeritaAcara(ctx, emp.ID, &request.SubmitBeritaAcaraRequest{Month: 12, Year: 2026, WitnessID: witA.ID}, meta)
+	assert.ErrorContains(t, err, "sedang menunggu persetujuan")
+
+	// 4. Reassign witness while pending_witness without revoking
+	reassigned, err := svc.ChangeBeritaAcaraWitness(ctx, emp.ID, sub1.ID, &request.ChangeWitnessRequest{WitnessID: witB.ID}, meta)
+	require.NoError(t, err)
+	assert.Equal(t, sub1.ID, reassigned.ID)
+	assert.Equal(t, witB.ID, reassigned.WitnessID)
+	assert.Equal(t, witB.Name, reassigned.WitnessName)
+
+	// Old witness A can no longer act on it
+	_, err = svc.WitnessAction(ctx, witA.ID, sub1.ID, &request.WitnessActionRequest{Action: "approve"}, meta)
+	assert.ErrorIs(t, err, domain.ErrForbidden)
+
+	// New witness B rejects it
+	rej, err := svc.WitnessAction(ctx, witB.ID, sub1.ID, &request.WitnessActionRequest{Action: "reject", Notes: "Please clarify"}, meta)
+	require.NoError(t, err)
+	assert.Equal(t, models.SubmissionStatusRejected, rej.Status)
+
+	// Revoke on rejected status must fail
+	err = svc.RevokeBeritaAcara(ctx, emp.ID, sub1.ID, meta)
+	assert.ErrorContains(t, err, "tidak dalam status yang dapat dibatalkan")
+
+	// 5. Resubmit after rejected preserves the exact DB ID
+	sub2, err := svc.SubmitBeritaAcara(ctx, emp.ID, &request.SubmitBeritaAcaraRequest{Month: 12, Year: 2026, WitnessID: witB.ID}, meta)
+	require.NoError(t, err)
+	assert.Equal(t, sub1.ID, sub2.ID)
+	assert.Equal(t, models.SubmissionStatusPendingWitness, sub2.Status)
+
+	// Approve by witness B -> signed
+	approved, err := svc.WitnessAction(ctx, witB.ID, sub2.ID, &request.WitnessActionRequest{Action: "approve"}, meta)
+	require.NoError(t, err)
+	assert.Equal(t, models.SubmissionStatusSigned, approved.Status)
+	assert.NotEmpty(t, approved.DocumentHash)
+
+	// Re-submit while signed must fail
+	_, err = svc.SubmitBeritaAcara(ctx, emp.ID, &request.SubmitBeritaAcaraRequest{Month: 12, Year: 2026, WitnessID: witB.ID}, meta)
+	assert.ErrorContains(t, err, "sudah ditandatangani")
+
+	// 6. Revoke BA is blocked if monthly timesheet is already signed
+	_, err = svc.SignTimesheet(ctx, emp.ID, &request.SignTimesheetRequest{Month: 12, Year: 2026}, meta)
+	require.NoError(t, err)
+	err = svc.RevokeBeritaAcara(ctx, emp.ID, sub2.ID, meta)
+	assert.ErrorIs(t, err, domain.ErrLockedPeriod)
+
+	// 7. DeleteSignature soft-deletes DB reference but preserves S3 object
+	err = svc.DeleteSignature(ctx, emp.ID)
+	require.NoError(t, err)
+	assert.Contains(t, storageSvc.files, "signatures/1.png")
+	sigResp, err := svc.GetSignature(ctx, emp.ID)
+	require.NoError(t, err)
+	assert.False(t, sigResp.HasSignature)
 }
